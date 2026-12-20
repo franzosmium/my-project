@@ -9,6 +9,7 @@ by editing .env with zero code modifications elsewhere in the project.
 
 import os
 from pathlib import Path
+
 from dotenv import load_dotenv
 from google import genai
 from google.oauth2 import service_account
