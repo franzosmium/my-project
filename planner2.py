@@ -1,14 +1,13 @@
 import os
 import json
-import sqlite3
 from pathlib import Path
 from pydantic import BaseModel
 from PIL import Image
 
-BASE_DIR = Path(__file__).parent
-
-from db import DB_PATH
 from gemini_client import get_gemini_client, get_gemini_model_name
+from storage import StorageBackend, resolve_storage
+
+BASE_DIR = Path(__file__).parent
 
 
 # Pydantic models mapping directly to your SQLite schema
@@ -24,61 +23,68 @@ class AdScript(BaseModel):
     shots: list[Shot]
 
 
-def get_brand_and_product_data(db_path: str, plan_id: str):
-    """Fetches brand DNA and product photo path from the database."""
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
+def get_brand_and_product_data(
+    plan_id: str,
+    storage: StorageBackend | None = None,
+    db_path: str | None = None,
+):
+    """Fetches brand DNA and product photo path via the configured StorageBackend."""
+    store = resolve_storage(storage=storage, db_path=db_path)
 
-    query = """
-        SELECT b.name as brand_name, b.mood, b.style, b.colors, b.cameras, b.lighting, b.surfaces, b.forbidden, b.notes,
-               p.name as product_name, p.category, p.key_feature, p.photo_path
-        FROM ad_plans a
-        JOIN products p ON a.product_id = p.product_id
-        JOIN brands b ON p.brand_id = b.brand_id
-        WHERE a.plan_id = ?
-    """
-    cursor.execute(query, (plan_id,))
-    row = cursor.fetchone()
-    conn.close()
+    plan = store.get_ad_plan(plan_id)
+    if not plan:
+        raise ValueError(f"Plan ID {plan_id} not found or missing brand/product links.")
 
-    if not row:
+    product = store.get_product(plan["product_id"]) if plan.get("product_id") else None
+    brand = (
+        store.get_brand(product["brand_id"])
+        if product and product.get("brand_id")
+        else None
+    )
+    if not product or not brand:
         raise ValueError(f"Plan ID {plan_id} not found or missing brand/product links.")
 
     brand_dna = f"""
-    Brand: {row['brand_name']}
-    Mood: {row['mood']}
-    Style: {row['style']}
-    Colors: {row['colors']}
-    Lighting: {row['lighting']}
-    Surfaces: {row['surfaces']}
-    Preferred Cameras: {row['cameras']}
-    Forbidden Elements: {row['forbidden']}
-    Notes: {row['notes']}
+    Brand: {brand['name']}
+    Mood: {brand.get('mood', '')}
+    Style: {brand.get('style', '')}
+    Colors: {brand.get('colors', '')}
+    Lighting: {brand.get('lighting', '')}
+    Surfaces: {brand.get('surfaces', '')}
+    Preferred Cameras: {brand.get('cameras', '')}
+    Forbidden Elements: {brand.get('forbidden', '')}
+    Notes: {brand.get('notes', '')}
 
-    Product: {row['product_name']} ({row['category']})
-    Key Feature: {row['key_feature']}
+    Product: {product['name']} ({product.get('category', '')})
+    Key Feature: {product.get('key_feature', '')}
     """
 
-    return brand_dna, row['photo_path']
+    return brand_dna, product.get("photo_path", "")
 
 
-def generate_script(plan_id: str, db_path: str = str(DB_PATH)):
+def generate_script(
+    plan_id: str,
+    db_path: str | None = None,
+    storage: StorageBackend | None = None,
+):
     """Executes Phase 2a: Vision analysis + Commercial Script Generation."""
     print(f"\n[PHASE 2a] Starting Script Generation for Plan '{plan_id}'...")
+    store = resolve_storage(storage=storage, db_path=db_path)
 
-    # 1. Fetch DB Context
-    brand_dna, photo_path = get_brand_and_product_data(db_path, plan_id)
+    # 1. Fetch Storage Context
+    brand_dna, photo_path = get_brand_and_product_data(plan_id, storage=store)
 
     # 2. Validate and load Product Image for Multimodal Vision
     if not photo_path or not os.path.exists(photo_path):
-        raise FileNotFoundError(f"Product image '{photo_path}' not found on disk. Please ensure photo_path is valid.")
+        raise FileNotFoundError(
+            f"Product image '{photo_path}' not found on disk. Please ensure photo_path is valid."
+        )
 
     print(f"Loading '{photo_path}' for Gemini Multimodal Vision...")
     try:
         product_image = Image.open(photo_path)
-    except Exception as e:
-        raise IOError(f"Failed to open product image '{photo_path}': {e}")
+    except OSError as e:
+        raise OSError(f"Failed to open product image '{photo_path}': {e}") from e
 
     # 3. Prepare Safe Instructions
     system_instructions = """
@@ -97,7 +103,7 @@ def generate_script(plan_id: str, db_path: str = str(DB_PATH)):
         "Here is the Brand DNA and Product context:",
         brand_dna,
         "Here is the clean product reference image:",
-        product_image
+        product_image,
     ]
 
     # 5. Connect via Centralized Gemini Client
@@ -113,11 +119,10 @@ def generate_script(plan_id: str, db_path: str = str(DB_PATH)):
                 "response_mime_type": "application/json",
                 "response_schema": AdScript,
                 "temperature": 0.7,
-            }
+            },
         )
     except Exception as e:
-        print(f"[ERROR] API Error: {e}")
-        return None
+        raise RuntimeError(f"Gemini script generation failed: {e}") from e
 
     script_data = json.loads(response.text)
 
@@ -128,33 +133,25 @@ def generate_script(plan_id: str, db_path: str = str(DB_PATH)):
 
     print(f"\n[SUCCESS] Script saved to '{review_path}'.")
 
-    # 7. Update SQLite Database State
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-
-    try:
-        # Update ad plan status
-        cursor.execute("UPDATE ad_plans SET status = 'pending_script_approval' WHERE plan_id = ?", (plan_id,))
-
-        # Clear existing shots if this is a regeneration
-        cursor.execute("DELETE FROM shots WHERE plan_id = ?", (plan_id,))
-
-        # Insert new shots
-        for shot in script_data['shots']:
-            shot_id = f"{plan_id}_{shot['shot_number']:02d}"
-            cursor.execute(
-                """INSERT INTO shots (shot_id, plan_id, shot_number, narrative_purpose, visual_description, status) 
-                   VALUES (?, ?, ?, ?, ?, 'planned')""",
-                (shot_id, plan_id, shot['shot_number'], shot['narrative_purpose'], shot['visual_description'])
-            )
-        conn.commit()
-    except sqlite3.Error as e:
-        print(f"[ERROR] Database Error: {e}")
-    finally:
-        conn.close()
+    # 7. Update Storage Backend State
+    shots_payload = [
+        {
+            "shot_id": f"{plan_id}_{shot['shot_number']:02d}",
+            "plan_id": plan_id,
+            "shot_number": shot["shot_number"],
+            "narrative_purpose": shot["narrative_purpose"],
+            "visual_description": shot["visual_description"],
+            "status": "planned",
+        }
+        for shot in script_data["shots"]
+    ]
+    store.replace_shots_for_plan(plan_id, shots_payload)
+    store.update_ad_plan(plan_id, {"status": "pending_script_approval"})
 
     print("\nDatabase state updated. Engine is now PAUSED (Approval Gate 1).")
-    print(f"ACTION REQUIRED: Open '{review_path}', review the script, make edits if needed, then run:")
+    print(
+        f"ACTION REQUIRED: Open '{review_path}', review the script, make edits if needed, then run:"
+    )
     print(f"  python cli.py approve-script {plan_id}\n")
 
     return str(review_path)

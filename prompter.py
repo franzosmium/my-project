@@ -8,18 +8,17 @@ Translates approved commercial scripts into continuous-flow technical prompts:
 Implements Approval Gate 2: Halts engine and exports {plan_id}_prompts_review.json.
 """
 
-import os
 import json
-import sqlite3
 import time
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Any
+
 from pydantic import BaseModel
 
-BASE_DIR = Path(__file__).parent
-
-from db import DB_PATH, get_db_connection
 from gemini_client import get_gemini_client, get_gemini_model_name
+from storage import StorageBackend, resolve_storage
+
+BASE_DIR = Path(__file__).parent
 
 
 # 1. Pydantic Schemas for Strict Turn-by-Turn Output
@@ -32,8 +31,12 @@ class ShotTechnicalPrompts(BaseModel):
     motion_prompt: str
 
 
-def sync_script_to_db(plan_id: str, db_path: Path = DB_PATH) -> bool:
-    """Reads the Phase 2a review file and updates the database with your manual edits."""
+def sync_script_to_db(
+    plan_id: str,
+    db_path: Path | None = None,
+    storage: StorageBackend | None = None,
+) -> bool:
+    """Reads the Phase 2a review file and updates storage with manual edits."""
     review_path = BASE_DIR / f"{plan_id}_script_review.json"
     if not review_path.exists():
         print(f"No review file found at '{review_path}'. Proceeding with existing DB state.")
@@ -42,76 +45,65 @@ def sync_script_to_db(plan_id: str, db_path: Path = DB_PATH) -> bool:
     with open(review_path, "r", encoding="utf-8") as f:
         script_data = json.load(f)
 
-    conn = get_db_connection(db_path)
-    with conn:
-        for shot in script_data.get("shots", []):
-            shot_id = f"{plan_id}_{shot['shot_number']:02d}"
-            conn.execute(
-                """UPDATE shots 
-                   SET narrative_purpose = ?, visual_description = ? 
-                   WHERE shot_id = ?""",
-                (shot.get("narrative_purpose", ""), shot.get("visual_description", ""), shot_id)
-            )
-        conn.execute("UPDATE ad_plans SET status = 'script_approved' WHERE plan_id = ?", (plan_id,))
-    conn.close()
-    print(f"[OK] Successfully synced approved script from '{review_path.name}' to database.")
+    store = resolve_storage(storage=storage, db_path=db_path)
+    for shot in script_data.get("shots", []):
+        shot_id = f"{plan_id}_{shot['shot_number']:02d}"
+        store.update_shot(
+            shot_id,
+            {
+                "narrative_purpose": shot.get("narrative_purpose", ""),
+                "visual_description": shot.get("visual_description", ""),
+            },
+        )
+    store.update_ad_plan(plan_id, {"status": "script_approved"})
+    print(f"[OK] Successfully synced approved script from '{review_path.name}' to storage.")
     return True
 
 
-def generate_prompts_step_by_step(plan_id: str, db_path: Path = DB_PATH) -> Optional[str]:
+def generate_prompts_step_by_step(
+    plan_id: str,
+    db_path: Path | None = None,
+    storage: StorageBackend | None = None,
+) -> str | None:
     """
     Executes Phase 2b: Multi-turn conversational prompt generation.
     Maintains conversational memory across turns to ensure continuous visual flow (A -> B -> C).
     """
     print(f"\n[PHASE 2b] Starting Sequential Prompt Generation for Plan '{plan_id}'...")
+    store = resolve_storage(storage=storage, db_path=db_path)
 
-    # 1. Fetch Context from DB
-    conn = get_db_connection(db_path)
-    cursor = conn.cursor()
+    # 1. Fetch Context from StorageBackend
+    plan = store.get_ad_plan(plan_id)
+    product = store.get_product(plan["product_id"]) if plan and plan.get("product_id") else None
+    brand = store.get_brand(product["brand_id"]) if product and product.get("brand_id") else None
+    shots_rows = store.list_shots_for_plan(plan_id)
 
-    cursor.execute("""
-        SELECT b.name as brand_name, b.mood, b.style, b.colors, b.lighting, 
-               b.surfaces, b.cameras, b.forbidden, b.notes,
-               p.name as product_name, p.category, p.key_feature,
-               a.global_image_seed
-        FROM ad_plans a
-        JOIN products p ON a.product_id = p.product_id
-        JOIN brands b ON p.brand_id = b.brand_id
-        WHERE a.plan_id = ?
-    """, (plan_id,))
-    brand_row = cursor.fetchone()
+    if not plan or not product or not brand or not shots_rows:
+        raise ValueError(
+            f"Missing data for Plan ID '{plan_id}'. Please ensure script was generated first."
+        )
 
-    cursor.execute("""
-        SELECT shot_id, shot_number, narrative_purpose, visual_description 
-        FROM shots 
-        WHERE plan_id = ? 
-        ORDER BY shot_number ASC
-    """, (plan_id,))
-    shots_rows = cursor.fetchall()
-    conn.close()
-
-    if not brand_row or not shots_rows:
-        raise ValueError(f"Missing data for Plan ID '{plan_id}'. Please ensure script was generated first.")
-
-    seed = brand_row["global_image_seed"] or 42
+    seed = plan.get("global_image_seed") or 42
 
     # 2. Build Universal System Context
     storyboard_context = "Approved Storyboard:\n"
     for row in shots_rows:
-        storyboard_context += f"- Shot {row['shot_number']} [{row['narrative_purpose']}]: {row['visual_description']}\n"
+        storyboard_context += (
+            f"- Shot {row['shot_number']} [{row['narrative_purpose']}]: {row['visual_description']}\n"
+        )
 
     brand_context = (
-        f"Brand: {brand_row['brand_name']}\n"
-        f"Mood: {brand_row['mood']}\n"
-        f"Style: {brand_row['style']}\n"
-        f"Colors: {brand_row['colors']}\n"
-        f"Lighting: {brand_row['lighting']}\n"
-        f"Surfaces: {brand_row['surfaces']}\n"
-        f"Preferred Cameras: {brand_row['cameras']}\n"
-        f"Forbidden Elements: {brand_row['forbidden']}\n"
-        f"Notes: {brand_row['notes']}\n"
-        f"Product: {brand_row['product_name']} ({brand_row['category']})\n"
-        f"Key Feature: {brand_row['key_feature']}"
+        f"Brand: {brand['name']}\n"
+        f"Mood: {brand.get('mood', '')}\n"
+        f"Style: {brand.get('style', '')}\n"
+        f"Colors: {brand.get('colors', '')}\n"
+        f"Lighting: {brand.get('lighting', '')}\n"
+        f"Surfaces: {brand.get('surfaces', '')}\n"
+        f"Preferred Cameras: {brand.get('cameras', '')}\n"
+        f"Forbidden Elements: {brand.get('forbidden', '')}\n"
+        f"Notes: {brand.get('notes', '')}\n"
+        f"Product: {product['name']} ({product.get('category', '')})\n"
+        f"Key Feature: {product.get('key_feature', '')}"
     )
 
     system_instructions = [
@@ -129,7 +121,7 @@ def generate_prompts_step_by_step(plan_id: str, db_path: Path = DB_PATH) -> Opti
         brand_context,
         "",
         "Full Approved Storyboard:",
-        storyboard_context
+        storyboard_context,
     ]
 
     # 3. Connect via Centralized Gemini Client
@@ -139,9 +131,7 @@ def generate_prompts_step_by_step(plan_id: str, db_path: Path = DB_PATH) -> Opti
 
     chat = client.chats.create(
         model=model_name,
-        config={
-            "system_instruction": "\n".join(system_instructions)
-        }
+        config={"system_instruction": "\n".join(system_instructions)},
     )
 
     # 4. Step 1: Base Environment (Frame 0)
@@ -158,19 +148,18 @@ def generate_prompts_step_by_step(plan_id: str, db_path: Path = DB_PATH) -> Opti
                 "response_mime_type": "application/json",
                 "response_schema": BaseEnvironment,
                 "temperature": 0.2,
-                "seed": seed
-            }
+                "seed": seed,
+            },
         )
         base_data = json.loads(response_base.text)
     except Exception as e:
-        print(f"[ERROR] Failed to generate Base Environment: {e}")
-        return None
+        raise RuntimeError(f"Gemini could not generate the base environment: {e}") from e
 
-    master_prompts: Dict[str, Any] = {
+    master_prompts: dict[str, Any] = {
         "plan_id": plan_id,
         "global_image_seed": seed,
         "base_environment_prompt": base_data["base_environment_prompt"],
-        "shots": []
+        "shots": [],
     }
     print(f"  Base Environment created: {base_data['base_environment_prompt'][:80]}...")
 
@@ -194,12 +183,12 @@ def generate_prompts_step_by_step(plan_id: str, db_path: Path = DB_PATH) -> Opti
                         "response_mime_type": "application/json",
                         "response_schema": ShotTechnicalPrompts,
                         "temperature": 0.2,
-                        "seed": seed
-                    }
+                        "seed": seed,
+                    },
                 )
                 shot_data = json.loads(response_shot.text)
                 break
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - Retry Gemini client or response errors.
                 print(f"  [WARN] Attempt {attempt + 1} failed for Shot {shot_num}: {e}")
                 time.sleep(1)
 
@@ -207,14 +196,16 @@ def generate_prompts_step_by_step(plan_id: str, db_path: Path = DB_PATH) -> Opti
             print(f"[ERROR] Failed to generate prompts for Shot {shot_num} after retries.")
             return None
 
-        master_prompts["shots"].append({
-            "shot_id": row["shot_id"],
-            "shot_number": shot_num,
-            "narrative_purpose": row["narrative_purpose"],
-            "visual_description": row["visual_description"],
-            "target_environment_prompt": shot_data["target_environment_prompt"],
-            "motion_prompt": shot_data["motion_prompt"]
-        })
+        master_prompts["shots"].append(
+            {
+                "shot_id": row["shot_id"],
+                "shot_number": shot_num,
+                "narrative_purpose": row["narrative_purpose"],
+                "visual_description": row["visual_description"],
+                "target_environment_prompt": shot_data["target_environment_prompt"],
+                "motion_prompt": shot_data["motion_prompt"],
+            }
+        )
         print(f"  Target: {shot_data['target_environment_prompt'][:60]}...")
         print(f"  Motion: {shot_data['motion_prompt'][:60]}...")
 
@@ -225,42 +216,45 @@ def generate_prompts_step_by_step(plan_id: str, db_path: Path = DB_PATH) -> Opti
 
     print(f"\n[SUCCESS] Prompts seamlessly generated and saved to '{review_path}'.")
 
-    # 7. Update SQLite Database State
-    conn = get_db_connection(db_path)
-    try:
-        with conn:
-            conn.execute(
-                "UPDATE ad_plans SET base_environment_prompt = ?, status = 'pending_prompt_approval' WHERE plan_id = ?",
-                (master_prompts["base_environment_prompt"], plan_id)
-            )
-
-            for s in master_prompts["shots"]:
-                conn.execute(
-                    """UPDATE shots 
-                       SET target_environment_prompt = ?, motion_prompt = ?, status = 'prompts_generated'
-                       WHERE shot_id = ?""",
-                    (s["target_environment_prompt"], s["motion_prompt"], s["shot_id"])
-                )
-
-            conn.execute(
-                """INSERT INTO generation_log (plan_id, step, status, message)
-                   VALUES (?, 'prompt_generation', 'success', 'Phase 2b completed, awaiting user approval')""",
-                (plan_id,)
-            )
-    except sqlite3.Error as e:
-        print(f"[ERROR] Database Error: {e}")
-    finally:
-        conn.close()
+    # 7. Update Storage Backend State
+    for s in master_prompts["shots"]:
+        store.update_shot(
+            s["shot_id"],
+            {
+                "target_environment_prompt": s["target_environment_prompt"],
+                "motion_prompt": s["motion_prompt"],
+                "status": "prompts_generated",
+            },
+        )
+    store.update_ad_plan(
+        plan_id,
+        {
+            "base_environment_prompt": master_prompts["base_environment_prompt"],
+            "status": "pending_prompt_approval",
+        },
+    )
+    store.log_generation(
+        plan_id=plan_id,
+        step="prompt_generation",
+        status="success",
+        message="Phase 2b completed, awaiting user approval",
+    )
 
     print("\nDatabase state updated. Engine is now PAUSED (Approval Gate 2).")
-    print(f"ACTION REQUIRED: Open '{review_path.name}', verify or refine the camera motions and environment transitions, then run:")
+    print(
+        f"ACTION REQUIRED: Open '{review_path.name}', verify or refine the camera motions and environment transitions, then run:"
+    )
     print(f"  python cli.py approve-prompts {plan_id}\n")
 
     return str(review_path)
 
 
-def approve_prompts(plan_id: str, db_path: Path = DB_PATH) -> bool:
-    """Approval Gate 2: Reads the approved/edited review file and locks prompts into the database."""
+def approve_prompts(
+    plan_id: str,
+    db_path: Path | None = None,
+    storage: StorageBackend | None = None,
+) -> bool:
+    """Approval Gate 2: Reads the approved/edited review file and locks prompts into storage."""
     review_path = BASE_DIR / f"{plan_id}_prompts_review.json"
     if not review_path.exists():
         print(f"[ERROR] Review file '{review_path}' not found.")
@@ -269,35 +263,36 @@ def approve_prompts(plan_id: str, db_path: Path = DB_PATH) -> bool:
     with open(review_path, "r", encoding="utf-8") as f:
         prompts_data = json.load(f)
 
-    conn = get_db_connection(db_path)
+    store = resolve_storage(storage=storage, db_path=db_path)
     try:
-        with conn:
-            conn.execute(
-                "UPDATE ad_plans SET base_environment_prompt = ?, status = 'prompts_approved' WHERE plan_id = ?",
-                (prompts_data.get("base_environment_prompt", ""), plan_id)
+        for s in prompts_data.get("shots", []):
+            store.update_shot(
+                s["shot_id"],
+                {
+                    "target_environment_prompt": s.get("target_environment_prompt", ""),
+                    "motion_prompt": s.get("motion_prompt", ""),
+                    "status": "prompts_approved",
+                },
             )
-
-            for s in prompts_data.get("shots", []):
-                conn.execute(
-                    """UPDATE shots
-                       SET target_environment_prompt = ?, motion_prompt = ?, status = 'prompts_approved'
-                       WHERE shot_id = ?""",
-                    (s.get("target_environment_prompt", ""), s.get("motion_prompt", ""), s["shot_id"])
-                )
-
-            conn.execute(
-                """INSERT INTO generation_log (plan_id, step, status, message)
-                   VALUES (?, 'prompt_approval', 'approved', 'User approved Phase 2b prompts')""",
-                (plan_id,)
-            )
-        print(f"[SUCCESS] Plan '{plan_id}' prompts approved and locked in database.")
+        store.update_ad_plan(
+            plan_id,
+            {
+                "base_environment_prompt": prompts_data.get("base_environment_prompt", ""),
+                "status": "prompts_approved",
+            },
+        )
+        store.log_generation(
+            plan_id=plan_id,
+            step="prompt_approval",
+            status="approved",
+            message="User approved Phase 2b prompts",
+        )
+        print(f"[SUCCESS] Plan '{plan_id}' prompts approved and locked in storage.")
         print("Ready for Phase 3: Continuous Image Generation.")
         return True
-    except sqlite3.Error as e:
-        print(f"[ERROR] Database sync error: {e}")
+    except Exception as e:  # noqa: BLE001 - Report failure from either storage backend.
+        print(f"[ERROR] Storage sync error: {e}")
         return False
-    finally:
-        conn.close()
 
 
 if __name__ == "__main__":
